@@ -1,0 +1,6 @@
+{
+  "name": "HTML APK Studio",
+  "description": "Offline editor a kompilátor HTML/CSS/JS projektů do samostatných podepsaných Android APK s podporou Android Bridge SDK 1.0.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
