@@ -6,6 +6,7 @@ import com.example.builder.AxmlEditor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -44,12 +45,10 @@ class ApkBuilderPocUnitTest {
 
     @Test
     fun `patch AXML, align ZIP, sign v2_v3, and verify real debug APK`() {
-        val debugApk = listOf(
-            File("build/outputs/apk/debug/app-debug.apk"),
-            File("app/build/outputs/apk/debug/app-debug.apk")
-        ).firstOrNull { it.exists() }
-        assertNotNull("app-debug.apk must exist after :app:assembleDebug", debugApk)
-        debugApk!!
+        val apkPath = System.getProperty("studio.template.apk.path")
+        assertNotNull("JVM property studio.template.apk.path must be set by Gradle", apkPath)
+        val debugApk = File(apkPath!!)
+        assertTrue("app-debug.apk must exist at ${debugApk.absolutePath}", debugApk.isFile && debugApk.length() > 0L)
 
         val tempDir = kotlin.io.path.createTempDirectory("poc_apk_").toFile()
         try {
@@ -82,11 +81,27 @@ class ApkBuilderPocUnitTest {
 
             val parsedAfter = AxmlEditor.inspect(patchedBytes)
             assertEquals(targetPkg, parsedAfter.packageName)
+            assertEquals("Moje PoC Aplikace", parsedAfter.label)
             assertEquals(42, parsedAfter.versionCode)
             assertEquals("2.4.0", parsedAfter.versionName)
             assertTrue("Fully qualified MainActivity preserved", parsedAfter.componentClasses.any { it == "com.example.MainActivity" })
             assertFalse("REQUEST_INSTALL_PACKAGES stripped", parsedAfter.permissions.contains("android.permission.REQUEST_INSTALL_PACKAGES"))
             assertTrue("FileProvider authority updated", parsedAfter.authorities.contains("$targetPkg.fileprovider"))
+            assertTrue("InitializationProvider authority updated distinctly", parsedAfter.authorities.contains("$targetPkg.androidx-startup"))
+            assertEquals("No duplicate provider authorities allowed", parsedAfter.authorities.size, parsedAfter.authorities.distinct().size)
+            assertFalse(
+                "No Studio package prefix allowed in provider authorities: ${parsedAfter.authorities}",
+                parsedAfter.authorities.any { it.startsWith("com.aistudio.htmlapkstudio.vkmqrx.") }
+            )
+            assertFalse(
+                "Custom defined permissions must be rewritten from Studio package",
+                parsedAfter.definedPermissions.any { it.startsWith("com.aistudio.htmlapkstudio.vkmqrx.") }
+            )
+            assertTrue(
+                "DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION rewritten to target package",
+                parsedAfter.definedPermissions.contains("$targetPkg.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION") &&
+                    parsedAfter.permissions.contains("$targetPkg.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION")
+            )
 
             val unsignedAligned = File(tempDir, "unsigned-aligned.apk")
             val signedApk = File(tempDir, "signed-poc.apk")
@@ -109,7 +124,10 @@ class ApkBuilderPocUnitTest {
                 }
             )
 
-            assertTrue("Aligned APK should verify 4B/4096B alignment", ApkZipAligner.verifyAlignment(unsignedAligned))
+            assertTrue("Aligned APK should verify 4B/16KB alignment", ApkZipAligner.verifyAlignment(unsignedAligned))
+            ZipFile(unsignedAligned).use { zf ->
+                assertNull("Old template JAR signature MF must be stripped before signing", zf.getEntry("META-INF/MANIFEST.MF"))
+            }
 
             val pass = "pocpass".toCharArray()
             val key = ApkSigningManager.generateSelfSignedPkcs12("PoC", "Studio", "poc", pass)
@@ -125,7 +143,10 @@ class ApkBuilderPocUnitTest {
             ZipFile(signedApk).use { zf ->
                 assertNotNull(zf.getEntry("assets/runtime_config.json"))
                 assertNotNull(zf.getEntry("assets/www/index.html"))
-                assertNotNull(zf.getEntry("resources.arsc"))
+                val resEntry = zf.getEntry("resources.arsc")
+                assertNotNull(resEntry)
+                assertEquals(java.util.zip.ZipEntry.STORED, resEntry.method)
+                assertNotNull("Fresh v1 signature manifest should be created by apksig", zf.getEntry("META-INF/MANIFEST.MF"))
             }
         } finally {
             tempDir.deleteRecursively()

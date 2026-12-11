@@ -1,11 +1,17 @@
-import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import com.android.build.api.artifact.SingleArtifact
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.testing.logging.TestExceptionFormat
+import org.gradle.api.tasks.testing.logging.TestLogEvent
+import org.gradle.process.CommandLineArgumentProvider
 
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.compose)
   alias(libs.plugins.google.devtools.ksp)
-  alias(libs.plugins.secrets)
-  alias(libs.plugins.google.services)
 }
 
 android {
@@ -79,21 +85,60 @@ android {
   }
 }
 
-// Configure the Secrets Gradle Plugin to use .env and .env.example files
-// to match the convention used in Web projects.
-secrets {
-  propertiesFileName = ".env"
-  defaultPropertiesFileName = ".env.example"
-  ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
+abstract class TemplateApkArgumentProvider : CommandLineArgumentProvider {
+  @get:InputFiles
+  @get:PathSensitive(PathSensitivity.RELATIVE)
+  abstract val apkDir: DirectoryProperty
+
+  @get:InputDirectory
+  @get:PathSensitive(PathSensitivity.RELATIVE)
+  abstract val assetsDir: DirectoryProperty
+
+  override fun asArguments(): Iterable<String> {
+    val dir = apkDir.get().asFile
+    val apkFile = dir.listFiles()
+      ?.firstOrNull { it.isFile && it.extension == "apk" }
+      ?: dir.resolve("app-debug.apk")
+    return listOf(
+      "-Dstudio.template.apk.path=${apkFile.absolutePath}",
+      "-Dstudio.assets.dir=${assetsDir.get().asFile.absolutePath}"
+    )
+  }
 }
 
-googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
+val studioAssetsDir = layout.projectDirectory.dir("src/main/assets")
+
+androidComponents {
+  onVariants(selector().withBuildType("debug")) { variant ->
+    val debugApkDir = variant.artifacts.get(SingleArtifact.APK)
+    tasks.withType(Test::class.java).configureEach {
+      if (name == "testDebugUnitTest") {
+        dependsOn("assembleDebug")
+        val argProvider = objects.newInstance(TemplateApkArgumentProvider::class.java).apply {
+          apkDir.set(debugApkDir)
+          assetsDir.set(studioAssetsDir)
+        }
+        jvmArgumentProviders.add(argProvider)
+        testLogging {
+          events(
+            TestLogEvent.FAILED,
+            TestLogEvent.SKIPPED,
+            TestLogEvent.STANDARD_ERROR
+          )
+          exceptionFormat = TestExceptionFormat.FULL
+          showExceptions = true
+          showCauses = true
+          showStackTraces = true
+        }
+      }
+    }
+  }
+}
 
 // Some unused dependencies are commented out below instead of being removed.
 // This makes it easy to add them back in the future if needed.
 dependencies {
   implementation(platform(libs.androidx.compose.bom))
-  // implementation(platform(libs.firebase.bom))
   // implementation(libs.accompanist.permissions)
   implementation(libs.androidx.activity.compose)
   // implementation(libs.androidx.camera.camera2)
@@ -120,9 +165,6 @@ dependencies {
   implementation(libs.bouncycastle.bcprov)
   implementation(libs.coil.compose)
   // implementation(libs.converter.moshi)
-  // implementation(libs.firebase.ai)
-  // implementation(libs.firebase.appcheck.recaptcha)
-  // implementation(libs.firebase.appcheck.debug)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
   // implementation(libs.logging.interceptor)

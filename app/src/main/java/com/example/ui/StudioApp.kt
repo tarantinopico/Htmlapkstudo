@@ -9,11 +9,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -51,7 +51,7 @@ enum class StudioDestination(val label: String, val icon: ImageVector, val tag: 
     PROJECTS("Projekty", Icons.Rounded.Folder, "nav_projects"),
     WORKSPACE("Projekt", Icons.Rounded.Code, "nav_workspace"),
     APK("APK", Icons.Rounded.Build, "nav_apk"),
-    SDK("SDK", Icons.Rounded.MenuBook, "nav_sdk")
+    SDK("SDK", Icons.AutoMirrored.Rounded.MenuBook, "nav_sdk")
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

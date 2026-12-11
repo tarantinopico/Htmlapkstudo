@@ -16,7 +16,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Validate required signing secrets
         env:
@@ -36,18 +36,18 @@ jobs:
           fi
 
       - name: Set up Temurin JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Set up Android SDK and accept licenses
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
-          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+          packages: "platform-tools platforms;android-36.1 platforms;android-36 build-tools;36.0.0"
 
       - name: Set up Gradle cache
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Prepare temporary debug.keystore & decode release keystore
         env:
@@ -58,7 +58,7 @@ jobs:
         run: |
           chmod +x ./gradlew
           if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
+            tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
           fi
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/release-raw.jks"
           if [ "$ANDROID_KEY_ALIAS" != "upload" ]; then
@@ -72,9 +72,9 @@ jobs:
           cp "$RUNNER_TEMP/release-raw.jks" "$RUNNER_TEMP/release.jks"
           keytool -list -keystore "$RUNNER_TEMP/release.jks" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias upload
 
-      - name: Run unit tests & lint before release
+      - name: Assemble debug APK & run unit tests and lint before release
         run: |
-          ./gradlew :app:testDebugUnitTest :app:lintDebug --no-daemon --stacktrace --console=plain
+          ./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug --no-daemon --stacktrace --console=plain
 
       - name: Build signed release APK
         env:
@@ -91,15 +91,16 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           OUT_NAME="HTML-APK-Studio-${TAG}.apk"
-          mkdir -p release_dist
+          mkdir -p release_dist diagnostics_release
           REL_APK="app/build/outputs/apk/release/app-release.apk"
           test -s "$REL_APK"
           cp "$REL_APK" "release_dist/${OUT_NAME}"
 
           BUILD_TOOLS="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools/36.0.0"
-          "$BUILD_TOOLS/zipalign" -c -p 4 "release_dist/${OUT_NAME}"
-          "$BUILD_TOOLS/apksigner" verify --verbose --min-sdk-version 30 "release_dist/${OUT_NAME}"
-          "$BUILD_TOOLS/aapt2" dump badging "release_dist/${OUT_NAME}" | head -n 25
+          "$BUILD_TOOLS/zipalign" -c -P 16 -v 4 "release_dist/${OUT_NAME}" > diagnostics_release/zipalign-release.txt 2>&1
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs --min-sdk-version 30 "release_dist/${OUT_NAME}" | tee diagnostics_release/apksigner-release.txt
+          "$BUILD_TOOLS/aapt2" dump badging "release_dist/${OUT_NAME}" | tee diagnostics_release/aapt2-badging-release.txt | head -n 25
+          "$BUILD_TOOLS/aapt2" dump xmltree "release_dist/${OUT_NAME}" --file AndroidManifest.xml > diagnostics_release/aapt2-manifest-release.txt
 
           (cd release_dist && sha256sum "${OUT_NAME}" > "${OUT_NAME}.sha256")
           echo "apk_file=release_dist/${OUT_NAME}" >> "$GITHUB_OUTPUT"
@@ -109,8 +110,23 @@ jobs:
         if: always()
         run: rm -f "$RUNNER_TEMP/release-raw.jks" "$RUNNER_TEMP/release.jks"
 
+      - name: Upload release build & audit diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-diagnostics
+          path: |
+            app/build/reports/tests/
+            app/build/test-results/
+            app/build/reports/lint-results-debug*
+            app/build/reports/problems/
+            build/reports/problems/
+            diagnostics_release/
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           name: "HTML APK Studio ${GITHUB_REF_NAME}"
           generate_release_notes: true

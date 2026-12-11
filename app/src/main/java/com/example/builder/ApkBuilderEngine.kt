@@ -364,6 +364,14 @@ class ApkBuilderEngine(
                 if (parsed.packageName == STUDIO_APPLICATION_ID) {
                     throw IllegalStateException("Výsledné APK nesmí sdílet package name Studia.")
                 }
+                if (parsed.authorities.size != parsed.authorities.distinct().size ||
+                    parsed.authorities.any { it.startsWith("$STUDIO_APPLICATION_ID.") }
+                ) {
+                    throw IllegalStateException("Chyba manifestu: duplicitní nebo cizí provider authorities (${parsed.authorities}).")
+                }
+                if (parsed.definedPermissions.any { it.startsWith("$STUDIO_APPLICATION_ID.") }) {
+                    throw IllegalStateException("Chyba manifestu: zůstalo oprávnění vázané na balíček Studia.")
+                }
                 verifiedPerms = parsed.permissions
 
                 val rtEntry = zf.getEntry("assets/runtime_config.json")

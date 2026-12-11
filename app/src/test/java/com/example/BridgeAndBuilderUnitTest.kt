@@ -159,10 +159,10 @@ class BridgeAndBuilderUnitTest {
 
     @Test
     fun `normative bridge JS and TypeScript assets expose all 13 modules`() {
-        val assetsDir = listOf(
-            File("src/main/assets"),
-            File("app/src/main/assets")
-        ).first { it.exists() }
+        val assetsPath = System.getProperty("studio.assets.dir")
+        assertNotNull("JVM property studio.assets.dir must be set by Gradle", assetsPath)
+        val assetsDir = File(assetsPath!!)
+        assertTrue("Assets dir must exist at ${assetsDir.absolutePath}", assetsDir.isDirectory)
 
         val js = File(assetsDir, "bridge/android-bridge.js").readText()
         val dts = File(assetsDir, "bridge/android-bridge.d.ts").readText()
@@ -180,22 +180,20 @@ class BridgeAndBuilderUnitTest {
 
     @Test
     fun `offline builder generates two independent signed APKs and verifies with host build-tools`() {
-        val templateApk = listOf(
-            File("build/outputs/apk/debug/app-debug.apk"),
-            File("app/build/outputs/apk/debug/app-debug.apk")
-        ).firstOrNull { it.exists() }
-        assertNotNull("app-debug.apk must exist after :app:assembleDebug", templateApk)
-        templateApk!!
+        val apkPath = System.getProperty("studio.template.apk.path")
+        assertNotNull("JVM property studio.template.apk.path must be set by Gradle", apkPath)
+        val templateApk = File(apkPath!!)
+        assertTrue("app-debug.apk must exist at ${templateApk.absolutePath}", templateApk.isFile && templateApk.length() > 0L)
+
+        val assetsPath = System.getProperty("studio.assets.dir")
+        assertNotNull("JVM property studio.assets.dir must be set by Gradle", assetsPath)
+        val bridgeJs = File(File(assetsPath!!), "bridge/android-bridge.js").readBytes()
 
         val tempDir = kotlin.io.path.createTempDirectory("multi_apk_test_").toFile()
         try {
             val manifestBytes = ZipFile(templateApk).use { zf ->
                 zf.getInputStream(zf.getEntry("AndroidManifest.xml")).use { it.readBytes() }
             }
-            val bridgeJs = listOf(
-                File("src/main/assets/bridge/android-bridge.js"),
-                File("app/src/main/assets/bridge/android-bridge.js")
-            ).first { it.exists() }.readBytes()
 
             // Build App Alpha (RSA-2048, local HTML + Bridge)
             val passA = "alpha-pass".toCharArray()
@@ -259,10 +257,14 @@ class BridgeAndBuilderUnitTest {
             assertTrue(vAlpha.verified)
             assertTrue(vBeta.verified)
             assertTrue(vAlphaV2.verified)
+            assertTrue("v2 must verify on Alpha", ApkSigningManager.verifyApk(apkAlpha, minSdkVersion = 24).v2Verified)
+            assertTrue("v2 must verify on Beta (ECDSA)", ApkSigningManager.verifyApk(apkBeta, minSdkVersion = 24).v2Verified)
+            assertEquals(keyA.sha256Fingerprint, vAlpha.signerSha256)
+            assertEquals(keyB.sha256Fingerprint, vBeta.signerSha256)
             assertNotEquals("Different apps should have distinct signers", vAlpha.signerSha256, vBeta.signerSha256)
             assertEquals("Update v2 must share exact signer SHA-256", vAlpha.signerSha256, vAlphaV2.signerSha256)
 
-            // Verify Studio artifacts stripped & runtime config valid in Alpha
+            // Verify Studio artifacts stripped & runtime config valid in Alpha & Beta
             ZipFile(apkAlphaV2).use { zf ->
                 assertNull("Studio docs must be stripped", zf.getEntry("assets/studio_docs/03_ANDROID_BRIDGE_SDK.md"))
                 val rtJson = zf.getInputStream(zf.getEntry("assets/runtime_config.json")).use { it.readBytes().decodeToString() }
@@ -275,38 +277,52 @@ class BridgeAndBuilderUnitTest {
                 assertEquals("com.offline.test.alpha", parsedManifest.packageName)
                 assertEquals(2, parsedManifest.versionCode)
                 assertFalse(parsedManifest.permissions.contains("android.permission.REQUEST_INSTALL_PACKAGES"))
+                assertTrue(parsedManifest.authorities.contains("com.offline.test.alpha.fileprovider"))
+                assertTrue(parsedManifest.authorities.contains("com.offline.test.alpha.androidx-startup"))
+                assertEquals(parsedManifest.authorities.size, parsedManifest.authorities.distinct().size)
+                assertTrue(parsedManifest.definedPermissions.contains("com.offline.test.alpha.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"))
             }
 
             // Host build-tools external check if ANDROID_SDK_ROOT is available
             val sdkRoot = System.getenv("ANDROID_SDK_ROOT")
             if (!sdkRoot.isNullOrBlank()) {
-                val apksigner = File(sdkRoot, "build-tools/36.0.0/apksigner")
-                if (apksigner.exists()) {
-                    val proc = ProcessBuilder(apksigner.absolutePath, "verify", "--min-sdk-version", "30", apkAlpha.absolutePath)
-                        .redirectErrorStream(true)
-                        .start()
-                    val out = proc.inputStream.bufferedReader().readText()
-                    assertEquals("Host apksigner failed: $out", 0, proc.waitFor())
-                }
-                val zipalign = File(sdkRoot, "build-tools/36.0.0/zipalign")
-                if (zipalign.exists()) {
-                    val proc = ProcessBuilder(zipalign.absolutePath, "-c", "-p", "4", apkAlpha.absolutePath)
-                        .redirectErrorStream(true)
-                        .start()
-                    val out = proc.inputStream.bufferedReader().readText()
-                    assertEquals("Host zipalign -c -p 4 failed: $out", 0, proc.waitFor())
-                }
-                val aapt2 = File(sdkRoot, "build-tools/36.0.0/aapt2")
-                if (aapt2.exists()) {
-                    val proc = ProcessBuilder(aapt2.absolutePath, "dump", "badging", apkAlphaV2.absolutePath)
-                        .redirectErrorStream(true)
-                        .start()
-                    val out = proc.inputStream.bufferedReader().readText()
-                    assertEquals("Host aapt2 dump badging failed: $out", 0, proc.waitFor())
-                    assertTrue("aapt2 package mismatch: $out", out.contains("name='com.offline.test.alpha'"))
-                    assertTrue("aapt2 versionCode mismatch: $out", out.contains("versionCode='2'"))
-                    assertTrue("aapt2 versionName mismatch: $out", out.contains("versionName='1.1.0'"))
-                    assertFalse("aapt2 must NOT declare REQUEST_INSTALL_PACKAGES", out.contains("REQUEST_INSTALL_PACKAGES"))
+                val buildToolsDir = File(sdkRoot, "build-tools")
+                    .listFiles()
+                    ?.filter { it.isDirectory }
+                    ?.maxByOrNull { it.name }
+                if (buildToolsDir != null) {
+                    val apksigner = File(buildToolsDir, "apksigner")
+                    if (apksigner.exists()) {
+                        for (apk in listOf(apkAlpha, apkBeta, apkAlphaV2)) {
+                            val proc = ProcessBuilder(apksigner.absolutePath, "verify", "--min-sdk-version", "30", apk.absolutePath)
+                                .redirectErrorStream(true)
+                                .start()
+                            val out = proc.inputStream.bufferedReader().readText()
+                            assertEquals("Host apksigner failed for ${apk.name}: $out", 0, proc.waitFor())
+                        }
+                    }
+                    val zipalign = File(buildToolsDir, "zipalign")
+                    if (zipalign.exists()) {
+                        for (apk in listOf(apkAlpha, apkBeta, apkAlphaV2)) {
+                            val proc = ProcessBuilder(zipalign.absolutePath, "-c", "-P", "16", "4", apk.absolutePath)
+                                .redirectErrorStream(true)
+                                .start()
+                            val out = proc.inputStream.bufferedReader().readText()
+                            assertEquals("Host zipalign -c -P 16 4 failed for ${apk.name}: $out", 0, proc.waitFor())
+                        }
+                    }
+                    val aapt2 = File(buildToolsDir, "aapt2")
+                    if (aapt2.exists()) {
+                        val proc = ProcessBuilder(aapt2.absolutePath, "dump", "badging", apkAlphaV2.absolutePath)
+                            .redirectErrorStream(true)
+                            .start()
+                        val out = proc.inputStream.bufferedReader().readText()
+                        assertEquals("Host aapt2 dump badging failed: $out", 0, proc.waitFor())
+                        assertTrue("aapt2 package mismatch: $out", out.contains("name='com.offline.test.alpha'"))
+                        assertTrue("aapt2 versionCode mismatch: $out", out.contains("versionCode='2'"))
+                        assertTrue("aapt2 versionName mismatch: $out", out.contains("versionName='1.1.0'"))
+                        assertFalse("aapt2 must NOT declare REQUEST_INSTALL_PACKAGES", out.contains("REQUEST_INSTALL_PACKAGES"))
+                    }
                 }
             }
         } finally {

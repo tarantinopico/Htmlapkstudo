@@ -17,8 +17,8 @@ import java.util.zip.ZipOutputStream
 
 /**
  * Deterministic APK ZIP writer that supports STORED entry alignment (4-byte for resources.arsc
- * and uncompressed assets, 4096-byte for .so libraries), deduplication, CRC-32 calculation,
- * and streaming writes before apksig signing.
+ * and uncompressed assets, 16384-byte (16 KB) for .so libraries), deduplication, CRC-32
+ * calculation, and streaming writes before apksig signing.
  */
 object ApkZipAligner {
 
@@ -188,7 +188,7 @@ object ApkZipAligner {
                     val isStored = entry.method == ZipEntry.STORED
                     val alignment = when {
                         !isStored -> 0
-                        entry.name.endsWith(".so") -> 4096
+                        entry.name.endsWith(".so") -> 16384
                         else -> 4
                     }
 
@@ -341,7 +341,7 @@ object ApkZipAligner {
                 val name = String(bytes, offset + 30, nameLen, Charsets.UTF_8)
                 val dataOffset = offset + 30 + nameLen + extraLen
                 if (method == ZipEntry.STORED) {
-                    val req = if (name.endsWith(".so")) 4096 else 4
+                    val req = if (name.endsWith(".so")) 16384 else 4
                     if (dataOffset % req != 0) return false
                 }
                 offset = (dataOffset + compSize).toInt()

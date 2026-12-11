@@ -72,6 +72,7 @@ object AxmlEditor {
         val versionName: String?,
         val label: String?,
         val permissions: List<String>,
+        val definedPermissions: List<String>,
         val componentClasses: List<String>,
         val authorities: List<String>
     )
@@ -137,6 +138,7 @@ object AxmlEditor {
         var versionName: String? = null
         var label: String? = null
         val permissions = mutableListOf<String>()
+        val definedPermissions = mutableListOf<String>()
         val components = mutableListOf<String>()
         val authorities = mutableListOf<String>()
 
@@ -151,6 +153,9 @@ object AxmlEditor {
                 "application" -> {
                     val lblAttr = node.attributes.firstOrNull { it.name == "label" }
                     label = lblAttr?.stringData ?: lblAttr?.let { "res:0x${it.intData.toString(16)}" }
+                }
+                "permission" -> {
+                    node.attributes.firstOrNull { it.name == "name" }?.stringData?.let { definedPermissions.add(it) }
                 }
                 "uses-permission" -> {
                     node.attributes.firstOrNull { it.name == "name" }?.stringData?.let { permissions.add(it) }
@@ -171,6 +176,7 @@ object AxmlEditor {
             versionName = versionName,
             label = label,
             permissions = permissions,
+            definedPermissions = definedPermissions,
             componentClasses = components,
             authorities = authorities
         )
@@ -201,12 +207,20 @@ object AxmlEditor {
             }
             if (node is XmlNode.StartElement && node.name == "uses-permission") {
                 val permName = node.attributes.firstOrNull { it.name == "name" }?.stringData
-                if (permName != null && (permName in patch.stripPermissions || permName !in patch.requiredPermissions)) {
+                val isPackageScopedPerm = permName != null && permName.startsWith("$originalPackage.")
+                if (!isPackageScopedPerm && permName != null &&
+                    (permName in patch.stripPermissions || permName !in patch.requiredPermissions)
+                ) {
                     skippingUsesPermission = true
                     continue
                 }
                 if (permName != null) {
-                    existingKeptPermissions.add(permName)
+                    val effectiveName = if (isPackageScopedPerm) {
+                        "${patch.targetPackage}." + permName.removePrefix("$originalPackage.")
+                    } else {
+                        permName
+                    }
+                    existingKeptPermissions.add(effectiveName)
                 }
             }
             if (skippingUsesPermission) {
@@ -258,6 +272,13 @@ object AxmlEditor {
                         upsertIntAttr(updatedAttrs, ANDROID_NS, "versionCode", KNOWN_ATTR_RESOURCE_IDS["versionCode"], TYPE_INT_DEC, patch.versionCode)
                         upsertStringAttr(updatedAttrs, ANDROID_NS, "versionName", KNOWN_ATTR_RESOURCE_IDS["versionName"], patch.versionName)
                     }
+                    "permission", "uses-permission" -> {
+                        val nameAttr = updatedAttrs.firstOrNull { it.name == "name" && it.namespaceUri == ANDROID_NS }
+                        val permName = nameAttr?.stringData
+                        if (permName != null && permName.startsWith("$originalPackage.")) {
+                            nameAttr.stringData = "${patch.targetPackage}." + permName.removePrefix("$originalPackage.")
+                        }
+                    }
                     "application" -> {
                         upsertStringAttr(updatedAttrs, ANDROID_NS, "label", KNOWN_ATTR_RESOURCE_IDS["label"], patch.appLabel)
                         upsertBooleanAttr(updatedAttrs, ANDROID_NS, "debuggable", KNOWN_ATTR_RESOURCE_IDS["debuggable"], false)
@@ -293,8 +314,17 @@ object AxmlEditor {
                         }
                         if (node.name == "provider") {
                             val authAttr = updatedAttrs.firstOrNull { it.name == "authorities" && it.namespaceUri == ANDROID_NS }
-                            if (authAttr?.stringData != null) {
-                                authAttr.stringData = "${patch.targetPackage}.fileprovider"
+                            val rawAuth = authAttr?.stringData
+                            if (rawAuth != null) {
+                                val rewrittenAuth = rawAuth.split(";").joinToString(";") { segment ->
+                                    when {
+                                        segment == originalPackage -> patch.targetPackage
+                                        segment.startsWith("$originalPackage.") ->
+                                            "${patch.targetPackage}." + segment.removePrefix("$originalPackage.")
+                                        else -> "${patch.targetPackage}.$segment"
+                                    }
+                                }
+                                authAttr.stringData = rewrittenAuth
                             }
                         }
                     }

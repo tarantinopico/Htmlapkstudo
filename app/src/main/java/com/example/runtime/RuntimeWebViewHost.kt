@@ -754,7 +754,6 @@ private fun configureWebViewSecurity(webView: WebView, config: RuntimeWebHostCon
     webView.settings.apply {
         javaScriptEnabled = config.jsEnabled
         domStorageEnabled = config.domStorageEnabled
-        databaseEnabled = config.domStorageEnabled
         allowFileAccess = false
         allowContentAccess = false
         @Suppress("DEPRECATION")

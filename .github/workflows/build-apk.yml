@@ -26,18 +26,18 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Temurin JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Set up Android SDK and accept licenses
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
-          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+          packages: "platform-tools platforms;android-36.1 platforms;android-36 build-tools;36.0.0"
 
       - name: Verify Gradle Wrapper integrity
         run: |
@@ -48,13 +48,13 @@ jobs:
           ./gradlew --version --no-daemon --console=plain
 
       - name: Set up Gradle cache
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Prepare debug.keystore
         run: |
           if [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
+              tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
             else
               keytool -genkeypair -v -keystore debug.keystore \
                 -storepass android -alias androiddebugkey -keypass android \
@@ -64,18 +64,24 @@ jobs:
           fi
           keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey
 
-      - name: Run JVM unit tests
+      - name: Assemble standalone Studio Debug APK
+        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace --console=plain
+
+      - name: Verify assembled APK exists and is non-empty
+        run: |
+          APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK_SRC"
+          ls -lh "$APK_SRC"
+
+      - name: Run JVM unit tests (with full assertion diagnostics)
         run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace --console=plain
 
       - name: Run Android Lint
         run: ./gradlew :app:lintDebug --no-daemon --stacktrace --console=plain
 
-      - name: Build universal standalone APK
-        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace --console=plain
-
-      - name: Verify Studio APK with aapt2, zipalign, and apksigner
+      - name: Verify Studio APK with aapt2, zipalign (16KB/.so), and apksigner
         run: |
-          mkdir -p dist
+          mkdir -p dist diagnostics
           APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
           test -s "$APK_SRC"
           cp "$APK_SRC" dist/HTML-APK-Studio.apk
@@ -85,15 +91,16 @@ jobs:
           test -x "$BUILD_TOOLS/apksigner"
           test -x "$BUILD_TOOLS/aapt2"
 
-          "$BUILD_TOOLS/zipalign" -c -p 4 dist/HTML-APK-Studio.apk
-          "$BUILD_TOOLS/apksigner" verify --verbose --min-sdk-version 30 dist/HTML-APK-Studio.apk
+          "$BUILD_TOOLS/zipalign" -c -P 16 -v 4 dist/HTML-APK-Studio.apk > diagnostics/zipalign-studio.txt 2>&1
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs --min-sdk-version 30 dist/HTML-APK-Studio.apk | tee diagnostics/apksigner-studio.txt
 
-          BADGING="$("$BUILD_TOOLS/aapt2" dump badging dist/HTML-APK-Studio.apk)"
-          echo "$BADGING" | head -n 30
-          echo "$BADGING" | grep -q "name='com.aistudio.htmlapkstudio.vkmqrx'"
-          echo "$BADGING" | grep -q "sdkVersion:'30'"
-          echo "$BADGING" | grep -q "targetSdkVersion:'36'"
-          if echo "$BADGING" | grep -q "testOnly='true'"; then
+          "$BUILD_TOOLS/aapt2" dump badging dist/HTML-APK-Studio.apk | tee diagnostics/aapt2-badging-studio.txt | head -n 35
+          "$BUILD_TOOLS/aapt2" dump xmltree dist/HTML-APK-Studio.apk --file AndroidManifest.xml > diagnostics/aapt2-manifest-studio.txt
+
+          grep -q "name='com.aistudio.htmlapkstudio.vkmqrx'" diagnostics/aapt2-badging-studio.txt
+          grep -q "sdkVersion:'30'" diagnostics/aapt2-badging-studio.txt
+          grep -q "targetSdkVersion:'36'" diagnostics/aapt2-badging-studio.txt
+          if grep -q "testOnly='true'" diagnostics/aapt2-badging-studio.txt; then
             echo "ERROR: APK must not be marked testOnly='true'"
             exit 1
           fi
@@ -119,7 +126,7 @@ jobs:
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "Optional release signing secrets not fully configured; skipping release APK build."
+            echo "Optional release signing secrets not fully configured; skipping optional release APK build."
           fi
 
       - name: Build & verify signed release APK (when secrets are set)
@@ -130,6 +137,7 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          mkdir -p dist diagnostics
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/release-raw.jks"
           if [ "$ANDROID_KEY_ALIAS" != "upload" ]; then
             keytool -changealias \
@@ -149,16 +157,16 @@ jobs:
           test -s "$REL_SRC"
           cp "$REL_SRC" dist/HTML-APK-Studio-release.apk
           BUILD_TOOLS="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools/36.0.0"
-          "$BUILD_TOOLS/zipalign" -c -p 4 dist/HTML-APK-Studio-release.apk
-          "$BUILD_TOOLS/apksigner" verify --verbose --min-sdk-version 30 dist/HTML-APK-Studio-release.apk
-          "$BUILD_TOOLS/aapt2" dump badging dist/HTML-APK-Studio-release.apk | head -n 20
+          "$BUILD_TOOLS/zipalign" -c -P 16 4 dist/HTML-APK-Studio-release.apk
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs --min-sdk-version 30 dist/HTML-APK-Studio-release.apk > diagnostics/apksigner-release.txt
+          "$BUILD_TOOLS/aapt2" dump badging dist/HTML-APK-Studio-release.apk > diagnostics/aapt2-badging-release.txt
 
       - name: Clean up temporary release keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/release-raw.jks" "$RUNNER_TEMP/release.jks"
 
       - name: Upload HTML-APK-Studio artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: HTML-APK-Studio
           path: |
@@ -169,21 +177,25 @@ jobs:
 
       - name: Upload optional release APK artifact
         if: steps.release_check.outputs.enabled == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: HTML-APK-Studio-release
           path: dist/HTML-APK-Studio-release.apk
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload unit test & lint reports
+      - name: Upload test, lint, APK audit & Gradle problems diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: build-reports
+          name: build-diagnostics
           path: |
             app/build/reports/tests/
+            app/build/test-results/
             app/build/reports/lint-results-debug*
+            app/build/reports/problems/
+            build/reports/problems/
+            diagnostics/
           if-no-files-found: ignore
           retention-days: 14
 
@@ -195,7 +207,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Enable KVM permissions on Ubuntu runner
         run: |
@@ -206,25 +218,25 @@ jobs:
           fi
 
       - name: Set up Temurin JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Set up Android SDK and accept licenses
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
-          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+          packages: "platform-tools platforms;android-36.1 platforms;android-36 build-tools;36.0.0"
 
       - name: Set up Gradle cache
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Prepare debug.keystore
         run: |
           chmod +x ./gradlew
           if [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
+              tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
             else
               keytool -genkeypair -v -keystore debug.keystore \
                 -storepass android -alias androiddebugkey -keypass android \
@@ -234,7 +246,7 @@ jobs:
           fi
 
       - name: Download built Studio APK artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: HTML-APK-Studio
           path: dist
@@ -252,24 +264,31 @@ jobs:
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
           script: |
             set -euo pipefail
+            mkdir -p e2e_apks diagnostics_e2e
             BUILD_TOOLS="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools/36.0.0"
+
+            dump_logcat_on_exit() {
+              adb logcat -d -v time > diagnostics_e2e/emulator-logcat.txt 2>&1 || true
+            }
+            trap dump_logcat_on_exit EXIT
 
             echo "=== 1. Install Studio APK & run full AndroidJUnit4 instrumentation suite ==="
             adb install -r -g dist/HTML-APK-Studio.apk
             ./gradlew :app:connectedDebugAndroidTest --no-daemon --stacktrace --console=plain
 
             echo "=== 2. Pull Studio-generated standalone APKs & verify outside Studio ==="
-            mkdir -p e2e_apks
             adb pull /sdcard/Android/data/com.aistudio.htmlapkstudio.vkmqrx/files/ci_e2e_apks/alpha-v1.apk e2e_apks/
             adb pull /sdcard/Android/data/com.aistudio.htmlapkstudio.vkmqrx/files/ci_e2e_apks/alpha-v2.apk e2e_apks/
             adb pull /sdcard/Android/data/com.aistudio.htmlapkstudio.vkmqrx/files/ci_e2e_apks/beta-v1.apk e2e_apks/
             adb pull /sdcard/Android/data/com.aistudio.htmlapkstudio.vkmqrx/files/ci_e2e_apks/remote-url.apk e2e_apks/
 
             for apk in e2e_apks/*.apk; do
+              base="$(basename "$apk" .apk)"
               echo "Verifying $apk..."
-              "$BUILD_TOOLS/zipalign" -c -p 4 "$apk"
-              "$BUILD_TOOLS/apksigner" verify --verbose --min-sdk-version 30 "$apk"
-              "$BUILD_TOOLS/aapt2" dump badging "$apk" | head -n 20
+              "$BUILD_TOOLS/zipalign" -c -P 16 4 "$apk"
+              "$BUILD_TOOLS/apksigner" verify --verbose --print-certs --min-sdk-version 30 "$apk" > "diagnostics_e2e/apksigner-${base}.txt"
+              "$BUILD_TOOLS/aapt2" dump badging "$apk" | tee "diagnostics_e2e/aapt2-badging-${base}.txt" | head -n 20
+              "$BUILD_TOOLS/aapt2" dump xmltree "$apk" --file AndroidManifest.xml > "diagnostics_e2e/aapt2-manifest-${base}.txt"
               if "$BUILD_TOOLS/aapt2" dump permissions "$apk" | grep -q "REQUEST_INSTALL_PACKAGES"; then
                 echo "ERROR: Generated runtime APK $apk must NOT declare REQUEST_INSTALL_PACKAGES!"
                 exit 1
@@ -330,18 +349,20 @@ jobs:
             adb install -r -g dist/HTML-APK-Studio.apk
             adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
             INSTR_OUT="$(adb shell am instrument -w -e class com.example.StudioEndToEndInstrumentedTest#studioUiBuildsVerifiedApkAndExportsStandaloneAlphaBetaUpdateAndRemoteApks com.aistudio.htmlapkstudio.vkmqrx.test/androidx.test.runner.AndroidJUnitRunner)"
-            echo "$INSTR_OUT"
+            echo "$INSTR_OUT" | tee diagnostics_e2e/offline-instrumentation.txt
             echo "$INSTR_OUT" | grep -q "OK (1 test)"
             adb shell svc wifi enable || true
             adb shell svc data enable || true
 
-      - name: Upload emulator test reports & generated APKs
+      - name: Upload emulator test reports, logcat, APK audits & generated APKs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: emulator-e2e-results
           path: |
             app/build/reports/androidTests/
+            app/build/outputs/androidTest-results/
             e2e_apks/
+            diagnostics_e2e/
           if-no-files-found: ignore
           retention-days: 14

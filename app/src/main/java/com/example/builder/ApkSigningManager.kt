@@ -2,6 +2,7 @@ package com.example.builder
 
 import com.android.apksig.ApkSigner
 import com.android.apksig.ApkVerifier
+import com.android.apksig.KeyConfig
 import org.bouncycastle.asn1.x500.X500Name
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
@@ -123,7 +124,7 @@ object ApkSigningManager {
             ?.takeIf { it.isNotEmpty() }
             ?: error("Certificate chain missing for alias '$alias'")
 
-        val signerConfig = ApkSigner.SignerConfig.Builder(alias, privateKey, chain).build()
+        val signerConfig = ApkSigner.SignerConfig.Builder(alias, KeyConfig.Jca(privateKey), chain).build()
         ApkSigner.Builder(listOf(signerConfig))
             .setInputApk(alignedUnsignedApk)
             .setOutputApk(signedApk)
