@@ -1,0 +1,119 @@
+name: Release Signed APK
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-apk:
+    name: Build, Verify & Publish Release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate required signing secrets
+        env:
+          HAS_KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          HAS_SP: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+          HAS_AL: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
+          HAS_KP: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
+        run: |
+          if [ "$HAS_KS" != "true" ] || [ "$HAS_SP" != "true" ] || [ "$HAS_AL" != "true" ] || [ "$HAS_KP" != "true" ]; then
+            echo "::error::Missing required GitHub Secrets for signed release!"
+            echo "Configure all four repository secrets under Settings -> Secrets and variables -> Actions:"
+            echo "  - ANDROID_KEYSTORE_BASE64 (base64 -w0 release.jks)"
+            echo "  - ANDROID_KEYSTORE_PASSWORD"
+            echo "  - ANDROID_KEY_ALIAS"
+            echo "  - ANDROID_KEY_PASSWORD"
+            exit 1
+          fi
+
+      - name: Set up Temurin JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK and accept licenses
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare temporary debug.keystore & decode release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x ./gradlew
+          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/release-raw.jks"
+          if [ "$ANDROID_KEY_ALIAS" != "upload" ]; then
+            keytool -changealias \
+              -keystore "$RUNNER_TEMP/release-raw.jks" \
+              -storepass "$ANDROID_KEYSTORE_PASSWORD" \
+              -alias "$ANDROID_KEY_ALIAS" \
+              -destalias upload \
+              -keypass "$ANDROID_KEY_PASSWORD"
+          fi
+          cp "$RUNNER_TEMP/release-raw.jks" "$RUNNER_TEMP/release.jks"
+          keytool -list -keystore "$RUNNER_TEMP/release.jks" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias upload
+
+      - name: Run unit tests & lint before release
+        run: |
+          ./gradlew :app:testDebugUnitTest :app:lintDebug --no-daemon --stacktrace --console=plain
+
+      - name: Build signed release APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KEYSTORE_PATH="$RUNNER_TEMP/release.jks" \
+          STORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD" \
+          KEY_PASSWORD="$ANDROID_KEY_PASSWORD" \
+            ./gradlew :app:assembleRelease --no-daemon --stacktrace --console=plain
+
+      - name: Audit release APK & generate checksum
+        id: audit
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          OUT_NAME="HTML-APK-Studio-${TAG}.apk"
+          mkdir -p release_dist
+          REL_APK="app/build/outputs/apk/release/app-release.apk"
+          test -s "$REL_APK"
+          cp "$REL_APK" "release_dist/${OUT_NAME}"
+
+          BUILD_TOOLS="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools/36.0.0"
+          "$BUILD_TOOLS/zipalign" -c -p 4 "release_dist/${OUT_NAME}"
+          "$BUILD_TOOLS/apksigner" verify --verbose --min-sdk-version 30 "release_dist/${OUT_NAME}"
+          "$BUILD_TOOLS/aapt2" dump badging "release_dist/${OUT_NAME}" | head -n 25
+
+          (cd release_dist && sha256sum "${OUT_NAME}" > "${OUT_NAME}.sha256")
+          echo "apk_file=release_dist/${OUT_NAME}" >> "$GITHUB_OUTPUT"
+          echo "sha_file=release_dist/${OUT_NAME}.sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up temporary release keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release-raw.jks" "$RUNNER_TEMP/release.jks"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "HTML APK Studio ${GITHUB_REF_NAME}"
+          generate_release_notes: true
+          files: |
+            ${{ steps.audit.outputs.apk_file }}
+            ${{ steps.audit.outputs.sha_file }}

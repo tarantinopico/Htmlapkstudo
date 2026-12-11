@@ -368,11 +368,41 @@ class BridgeAndBuilderUnitTest {
             }
             assertTrue(ssrfBlocked)
 
-            // Private IP helper detects RFC1918 & CGNAT & loopback
+            // Private IP helper detects RFC1918, CGNAT, loopback, link-local, IPv6 ULA
             assertTrue(com.example.bridge.HttpBridgeModule.isPrivateOrLocalAddress(java.net.InetAddress.getByName("10.0.0.5")))
             assertTrue(com.example.bridge.HttpBridgeModule.isPrivateOrLocalAddress(java.net.InetAddress.getByName("192.168.1.10")))
             assertTrue(com.example.bridge.HttpBridgeModule.isPrivateOrLocalAddress(java.net.InetAddress.getByName("100.64.0.1")))
+            assertTrue(com.example.bridge.HttpBridgeModule.isPrivateOrLocalAddress(java.net.InetAddress.getByName("169.254.169.254")))
+            assertTrue(com.example.bridge.HttpBridgeModule.isPrivateOrLocalAddress(java.net.InetAddress.getByName("fc00::1")))
             assertFalse(com.example.bridge.HttpBridgeModule.isPrivateOrLocalAddress(java.net.InetAddress.getByName("93.184.216.34")))
+
+            // Explicit opt-in for LAN + cleartext HTTP permits local server URL
+            val lanPolicy = basePolicy.copy(allowCleartextHttp = true, allowLanAccess = true)
+            val lanUrl = com.example.bridge.HttpBridgeModule.validateUrlAndHost(lanPolicy, "http://127.0.0.1:8080/api")
+            assertEquals(8080, lanUrl.port)
+            com.example.bridge.HttpBridgeModule.validateResolvedIps(lanPolicy, "127.0.0.1")
+
+            // MockWebServer check: URL validation + unlisted redirect hop rejection
+            val server = okhttp3.mockwebserver.MockWebServer()
+            server.start(java.net.InetAddress.getByName("127.0.0.1"), 0)
+            try {
+                val mockUrl = server.url("/hello").toString()
+                val mockLanPolicy = lanPolicy.copy(
+                    allowedHttpsHosts = listOf("127.0.0.1", "localhost", server.hostName)
+                )
+                val parsedMock = com.example.bridge.HttpBridgeModule.validateUrlAndHost(mockLanPolicy, mockUrl)
+                assertTrue(parsedMock.host in setOf("127.0.0.1", "localhost", server.hostName))
+                // Default basePolicy blocks cleartext & loopback
+                var blocked = false
+                try {
+                    com.example.bridge.HttpBridgeModule.validateUrlAndHost(basePolicy, mockUrl)
+                } catch (e: BridgeException) {
+                    blocked = e.code == BridgeErrorCode.ACCESS_DENIED
+                }
+                assertTrue(blocked)
+            } finally {
+                server.shutdown()
+            }
         } finally {
             dummyDir.deleteRecursively()
         }

@@ -414,7 +414,7 @@ class ApkBuilderEngine(
                 versionName = project.config.versionName,
                 apkSizeBytes = finalFile.length(),
                 apkSha256 = apkSha256,
-                signerSha256 = verify.signerSha256 ?: keyRecord.sha256Fingerprint,
+                signerSha256 = verify.signerSha256,
                 permissions = verifiedPerms,
                 status = BuildStatus.VERIFIED,
                 createdAtEpochMs = System.currentTimeMillis(),

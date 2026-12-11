@@ -43,7 +43,9 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsBottomHeight
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -90,9 +92,9 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FilterInputStream
 import java.io.InputStream
-import java.nio.charset.Charset
-import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.min
 
 data class RuntimeWebHostConfig(
     val policy: com.example.bridge.BridgePolicy,
@@ -151,7 +153,7 @@ fun RuntimeWebViewHost(
 
     val webViewRef = remember { mutableStateOf<WebView?>(null) }
     val replyProxyRef = remember { mutableStateOf<JavaScriptReplyProxy?>(null) }
-    val mediaTokens = remember { ConcurrentHashMap<String, String>() }
+    val handshakeDoneRef = remember { mutableStateOf(false) }
 
     // Activity Result Launchers for SAF & All-Files
     var pendingFilePick by remember { mutableStateOf<CompletableDeferred<List<Uri>>?>(null) }
@@ -262,6 +264,7 @@ fun RuntimeWebViewHost(
     )
 
     fun sendEventToJs(eventName: String, data: JSONObject) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return
         val proxy = replyProxyRef.value ?: return
         val envelope = JSONObject().apply {
             put("event", eventName)
@@ -272,8 +275,10 @@ fun RuntimeWebViewHost(
         }
     }
 
-    LaunchedEffect(currentInsetsSnapshot) {
-        sendEventToJs("insetsChanged", currentInsetsSnapshot.toJson())
+    LaunchedEffect(currentInsetsSnapshot, handshakeDoneRef.value) {
+        if (handshakeDoneRef.value) {
+            sendEventToJs("insetsChanged", currentInsetsSnapshot.toJson())
+        }
     }
 
     val hostCallbacks = remember(config) {
@@ -481,12 +486,10 @@ fun RuntimeWebViewHost(
             }
 
             override fun registerContentMedia(token: String, ref: String, mimeType: String, sizeBytes: Long?) {
-                mediaTokens[token] = ref
+                // Tracked authoritatively in FilesBridgeModule.contentMediaRegistry
             }
 
-            override fun revokeContentMedia(token: String): Boolean {
-                return mediaTokens.remove(token) != null
-            }
+            override fun revokeContentMedia(token: String): Boolean = true
         }
     }
 
@@ -549,82 +552,123 @@ fun RuntimeWebViewHost(
         }
     }
 
+    val outerModifier = modifier.fillMaxSize()
     val containerModifier = if (edgeToEdge || fullscreen) {
-        modifier.fillMaxSize()
+        Modifier.fillMaxSize()
     } else {
-        modifier
+        Modifier
             .fillMaxSize()
             .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.navigationBars).union(WindowInsets.displayCutout).union(WindowInsets.ime))
     }
 
-    Box(modifier = containerModifier) {
-        if (webViewError != null) {
-            Surface(
-                modifier = Modifier.fillMaxSize(),
-                color = MaterialTheme.colorScheme.surface
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxSize().padding(24.dp),
-                    verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text("Chyba WebView / Bridge", style = MaterialTheme.typography.headlineSmall)
-                    Text(
-                        webViewError!!,
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.padding(top = 12.dp)
-                    )
-                    Button(
-                        onClick = { onExitRequested?.invoke() ?: activity?.finish() },
-                        modifier = Modifier.padding(top = 20.dp)
-                    ) {
-                        Text("Zavřít")
-                    }
-                }
-            }
-        } else {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    WebView(ctx).apply {
-                        configureWebViewSecurity(this, config)
-                        if (config.sourceMode == ProjectSourceMode.LOCAL_HTML) {
-                            attachLocalBridgeAndAssetLoader(
-                                webView = this,
-                                context = ctx,
-                                config = config,
-                                dispatcher = dispatcher,
-                                replyProxyRef = replyProxyRef,
-                                scope = scope,
-                                onConsoleLog = onConsoleLog,
-                                onFatalWebViewError = { webViewError = it }
-                            )
-                            loadUrl("https://appassets.androidplatform.net/assets/www/${config.entrypoint}")
-                        } else {
-                            // Unprivileged Remote URL mode: ZERO Bridge, ZERO local access, strict TLS
-                            webViewClient = object : WebViewClient() {
-                                override fun onReceivedSslError(v: WebView?, handler: SslErrorHandler?, error: SslError?) {
-                                    handler?.cancel()
-                                    onConsoleLog?.invoke(ConsoleLogEntry("ERROR", "TLS chyba: ${error?.primaryError}", "WebView"))
-                                }
-                            }
-                            webChromeClient = buildWebChrome(onConsoleLog)
-                            loadUrl(config.remoteUrl)
-                        }
-                        webViewRef.value = this
-                    }
-                },
-                update = { wv ->
-                    if (reloadTrigger > 0 && wv.tag != reloadTrigger) {
-                        wv.tag = reloadTrigger
-                        if (config.sourceMode == ProjectSourceMode.LOCAL_HTML) {
-                            wv.loadUrl("https://appassets.androidplatform.net/assets/www/${config.entrypoint}")
-                        } else {
-                            wv.loadUrl(config.remoteUrl)
-                        }
-                    }
-                }
+    Box(modifier = outerModifier) {
+        // Explicit system bar backdrop strips for Android 15/16 (API 35+) where window.statusBarColor is deprecated
+        if (!edgeToEdge && !fullscreen && statusBarCfg.visible) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .windowInsetsTopHeight(WindowInsets.statusBars)
+                    .align(Alignment.TopCenter)
+                    .background(parseComposeColorSafe(statusBarCfg.color))
             )
+        }
+        if (!edgeToEdge && !fullscreen && navBarCfg.visible) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .windowInsetsBottomHeight(WindowInsets.navigationBars)
+                    .align(Alignment.BottomCenter)
+                    .background(parseComposeColorSafe(navBarCfg.color))
+            )
+        }
+
+        Box(modifier = containerModifier) {
+            if (webViewError != null) {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = MaterialTheme.colorScheme.surface
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxSize().padding(24.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text("Chyba WebView / Bridge", style = MaterialTheme.typography.headlineSmall)
+                        Text(
+                            webViewError!!,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(top = 12.dp)
+                        )
+                        Button(
+                            onClick = { onExitRequested?.invoke() ?: activity?.finish() },
+                            modifier = Modifier.padding(top = 20.dp)
+                        ) {
+                            Text("Zavřít")
+                        }
+                    }
+                }
+            } else {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            configureWebViewSecurity(this, config)
+                            if (config.sourceMode == ProjectSourceMode.LOCAL_HTML) {
+                                attachLocalBridgeAndAssetLoader(
+                                    webView = this,
+                                    context = ctx,
+                                    config = config,
+                                    dispatcher = dispatcher,
+                                    replyProxyRef = replyProxyRef,
+                                    handshakeDoneRef = handshakeDoneRef,
+                                    scope = scope,
+                                    onConsoleLog = onConsoleLog,
+                                    onFatalWebViewError = { webViewError = it }
+                                )
+                                loadUrl("https://appassets.androidplatform.net/assets/www/${config.entrypoint}")
+                            } else {
+                                // Unprivileged Remote URL mode: ZERO Bridge, ZERO local access, strict scheme & TLS
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                                        val url = request?.url ?: return true
+                                        val scheme = url.scheme?.lowercase() ?: return true
+                                        if (scheme == "https") return false
+                                        if (scheme == "http" && config.policy.allowCleartextHttp) return false
+                                        onConsoleLog?.invoke(ConsoleLogEntry("WARN", "Zablokováno schéma v URL režimu: $scheme", "WebView"))
+                                        return true
+                                    }
+
+                                    override fun onReceivedSslError(v: WebView?, handler: SslErrorHandler?, error: SslError?) {
+                                        handler?.cancel()
+                                        onConsoleLog?.invoke(ConsoleLogEntry("ERROR", "TLS chyba: ${error?.primaryError}", "WebView"))
+                                    }
+                                }
+                                webChromeClient = buildWebChrome(onConsoleLog)
+                                loadUrl(config.remoteUrl)
+                            }
+                            webViewRef.value = this
+                        }
+                    },
+                    update = { wv ->
+                        if (reloadTrigger > 0 && wv.tag != reloadTrigger) {
+                            wv.tag = reloadTrigger
+                            if (config.sourceMode == ProjectSourceMode.LOCAL_HTML) {
+                                wv.loadUrl("https://appassets.androidplatform.net/assets/www/${config.entrypoint}")
+                            } else {
+                                wv.loadUrl(config.remoteUrl)
+                            }
+                        }
+                    },
+                    onRelease = { wv ->
+                        if (webViewRef.value === wv) webViewRef.value = null
+                        replyProxyRef.value = null
+                        wv.stopLoading()
+                        wv.webChromeClient = null
+                        wv.removeAllViews()
+                        wv.destroy()
+                    }
+                )
+            }
         }
     }
 
@@ -736,6 +780,7 @@ private fun attachLocalBridgeAndAssetLoader(
     config: RuntimeWebHostConfig,
     dispatcher: BridgeDispatcher,
     replyProxyRef: androidx.compose.runtime.MutableState<JavaScriptReplyProxy?>,
+    handshakeDoneRef: androidx.compose.runtime.MutableState<Boolean>,
     scope: kotlinx.coroutines.CoroutineScope,
     onConsoleLog: ((ConsoleLogEntry) -> Unit)?,
     onFatalWebViewError: (String) -> Unit
@@ -761,7 +806,12 @@ private fun attachLocalBridgeAndAssetLoader(
             scope.launch(Dispatchers.Default) {
                 val resp = dispatcher.dispatchRaw(payload)
                 scope.launch(Dispatchers.Main) {
-                    runCatching { replyProxy.postMessage(resp.toString()) }
+                    if (resp.optBoolean("ok", false) && !handshakeDoneRef.value) {
+                        handshakeDoneRef.value = true
+                    }
+                    if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                        runCatching { replyProxy.postMessage(resp.toString()) }
+                    }
                 }
             }
         }
@@ -901,13 +951,38 @@ private fun serveMediaResponse(
             "Content-Range" to "bytes $start-$end/$totalLen",
             "Content-Length" to len.toString()
         )
-        return WebResourceResponse(mime, null, 206, "Partial Content", headers, stream)
+        return WebResourceResponse(mime, null, 206, "Partial Content", headers, LimitedInputStream(stream, len))
     }
     val headers = buildMap {
         put("Accept-Ranges", "bytes")
         if (totalLen != null) put("Content-Length", totalLen.toString())
     }
     return WebResourceResponse(mime, null, 200, "OK", headers, stream)
+}
+
+private class LimitedInputStream(
+    delegate: InputStream,
+    private var remaining: Long
+) : FilterInputStream(delegate) {
+    override fun read(): Int {
+        if (remaining <= 0) return -1
+        val b = super.read()
+        if (b >= 0) remaining--
+        return b
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (remaining <= 0) return -1
+        val toRead = min(len.toLong(), remaining).toInt()
+        val r = super.read(b, off, toRead)
+        if (r > 0) remaining -= r
+        return r
+    }
+}
+
+private fun parseComposeColorSafe(hex: String): androidx.compose.ui.graphics.Color {
+    return runCatching { androidx.compose.ui.graphics.Color(Color.parseColor(hex.trim())) }
+        .getOrDefault(androidx.compose.ui.graphics.Color.Transparent)
 }
 
 private fun local404(): WebResourceResponse =

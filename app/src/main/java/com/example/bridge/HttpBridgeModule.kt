@@ -68,30 +68,7 @@ class HttpBridgeModule(
                 opId = opId
             ) { finalUrl, resp ->
                 val rawBytes = readResponseLimited(resp.body?.byteStream(), BridgeLimits.MAX_HTTP_RESPONSE_BYTES)
-                val parsedData: Any = when (responseType) {
-                    "base64" -> Base64.encodeToString(rawBytes, Base64.NO_WRAP)
-                    "json" -> {
-                        val txt = String(rawBytes, Charsets.UTF_8)
-                        runCatching {
-                            when {
-                                txt.trimStart().startsWith("[") -> JSONArray(txt)
-                                txt.trimStart().startsWith("{") -> JSONObject(txt)
-                                else -> JSONObject.NULL.also {
-                                    // Allow JSON primitives
-                                    val probe = JSONArray("[$txt]")
-                                    return@runCatching probe.get(0)
-                                }
-                            }
-                        }.getOrElse {
-                            throw BridgeException(
-                                BridgeErrorCode.IO_ERROR,
-                                "Neplatný JSON v HTTP odpovědi.",
-                                JSONObject().put("status", resp.code)
-                            )
-                        }
-                    }
-                    else -> String(rawBytes, Charsets.UTF_8)
-                }
+                val parsedData = parseResponseData(responseType, rawBytes, resp.code)
 
                 JSONObject().apply {
                     put("status", resp.code)
@@ -290,20 +267,7 @@ class HttpBridgeModule(
                 opId = opId
             ) { finalUrl, resp ->
                 val rawBytes = readResponseLimited(resp.body?.byteStream(), BridgeLimits.MAX_HTTP_RESPONSE_BYTES)
-                val data: Any = when (responseType) {
-                    "base64" -> Base64.encodeToString(rawBytes, Base64.NO_WRAP)
-                    "json" -> runCatching {
-                        val t = String(rawBytes, Charsets.UTF_8)
-                        if (t.trimStart().startsWith("[")) JSONArray(t) else JSONObject(t)
-                    }.getOrElse {
-                        throw BridgeException(
-                            BridgeErrorCode.IO_ERROR,
-                            "Neplatný JSON v HTTP odpovědi.",
-                            JSONObject().put("status", resp.code)
-                        )
-                    }
-                    else -> String(rawBytes, Charsets.UTF_8)
-                }
+                val data = parseResponseData(responseType, rawBytes, resp.code)
                 JSONObject().apply {
                     put("status", resp.code)
                     put("ok", resp.isSuccessful)
@@ -461,23 +425,28 @@ class HttpBridgeModule(
         }
     }
 
-    private fun isPrivateOrLocal(addr: InetAddress): Boolean {
-        if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress ||
-            addr.isSiteLocalAddress || addr.isMulticastAddress
-        ) return true
-        val raw = addr.address
-        if (addr is Inet4Address && raw.size == 4) {
-            val b0 = raw[0].toInt() and 0xFF
-            val b1 = raw[1].toInt() and 0xFF
-            if (b0 == 100 && b1 in 64..127) return true // CGNAT 100.64.0.0/10
-            if (b0 == 169 && b1 == 254) return true // Link-local
-            if (b0 == 0) return true
+    private fun parseResponseData(responseType: String, rawBytes: ByteArray, statusCode: Int): Any {
+        return when (responseType) {
+            "base64" -> Base64.encodeToString(rawBytes, Base64.NO_WRAP)
+            "json" -> {
+                val txt = String(rawBytes, Charsets.UTF_8)
+                runCatching {
+                    val trimmed = txt.trimStart()
+                    when {
+                        trimmed.startsWith("[") -> JSONArray(trimmed)
+                        trimmed.startsWith("{") -> JSONObject(trimmed)
+                        else -> JSONArray("[$trimmed]").get(0)
+                    }
+                }.getOrElse {
+                    throw BridgeException(
+                        BridgeErrorCode.IO_ERROR,
+                        "Neplatný JSON v HTTP odpovědi.",
+                        JSONObject().put("status", statusCode)
+                    )
+                }
+            }
+            else -> String(rawBytes, Charsets.UTF_8)
         }
-        if (addr is Inet6Address && raw.size == 16) {
-            val first = raw[0].toInt() and 0xFF
-            if ((first and 0xFE) == 0xFC) return true // Unique local fc00::/7
-        }
-        return false
     }
 
     private fun buildBody(method: String, bodyJson: JSONObject?): RequestBody? {
@@ -488,11 +457,11 @@ class HttpBridgeModule(
         return when (type) {
             "json" -> {
                 val str = when (data) {
+                    null -> "null"
                     is JSONObject -> data.toString()
                     is JSONArray -> data.toString()
-                    null, JSONObject.NULL -> "null"
                     is String -> JSONObject.quote(data)
-                    else -> data.toString()
+                    else -> if (data == JSONObject.NULL) "null" else data.toString()
                 }
                 val bytes = str.toByteArray(Charsets.UTF_8)
                 if (bytes.size > BridgeLimits.MAX_TEXT_BYTES) throw BridgeException(BridgeErrorCode.TOO_LARGE, "Tělo požadavku přesahuje 1 MiB.")

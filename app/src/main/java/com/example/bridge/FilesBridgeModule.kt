@@ -228,12 +228,15 @@ class FilesBridgeModule(
             }.getOrDefault(false)
         }
         val candidate = File(ref)
-        val root = findMatchingLocalRootForCandidate(candidate)
-            ?: throw BridgeException(BridgeErrorCode.ACCESS_DENIED, "Cesta je mimo povolené kořeny.")
-        if (isForbiddenOrProtectedFile(candidate)) {
-            throw BridgeException(BridgeErrorCode.ACCESS_DENIED, "Přístup k chráněné cestě je zakázán.")
+        if (Files.isSymbolicLink(candidate.toPath())) {
+            throw BridgeException(BridgeErrorCode.ACCESS_DENIED, "Přístup k symlinkům je zakázán.")
         }
         val canonical = candidate.canonicalFile
+        val root = findMatchingLocalRootForCandidate(canonical)
+            ?: throw BridgeException(BridgeErrorCode.ACCESS_DENIED, "Cesta je mimo povolené kořeny.")
+        if (isForbiddenOrProtectedFile(canonical)) {
+            throw BridgeException(BridgeErrorCode.ACCESS_DENIED, "Přístup k chráněné cestě je zakázán.")
+        }
         if (!isInsideRoot(canonical, root.fileDir!!)) {
             throw BridgeException(BridgeErrorCode.ACCESS_DENIED, "Cesta uniká mimo povolený kořen.")
         }
@@ -595,6 +598,16 @@ class FilesBridgeModule(
             if (move && source is ResolvedRef.Local && destDir is ResolvedRef.Local) {
                 val targetName = resolveTargetNameLocal(destDir.file, source.file.name, conflict)
                 val targetFile = File(destDir.file, targetName)
+                if (targetFile.canonicalFile == source.file.canonicalFile) {
+                    val bytes = if (source.file.isFile) source.file.length() else 0L
+                    emitProgress(opId, kind, "Dokončeno", bytes, bytes, 1, 1)
+                    return@withContext JSONObject().apply {
+                        put("ref", source.file.canonicalPath)
+                        put("bytes", bytes)
+                        put("entries", 1)
+                        put("operationId", opId)
+                    }
+                }
                 if (targetFile.exists() && conflict == "overwrite") {
                     targetFile.deleteRecursively()
                 }
@@ -619,6 +632,16 @@ class FilesBridgeModule(
                 source is ResolvedRef.Local && destDir is ResolvedRef.Local -> {
                     val targetName = resolveTargetNameLocal(destDir.file, source.file.name, conflict)
                     val targetFile = File(destDir.file, targetName)
+                    if (targetFile.canonicalFile == source.file.canonicalFile) {
+                        val bytes = if (source.file.isFile) source.file.length() else 0L
+                        emitProgress(opId, kind, "Dokončeno", bytes, bytes, 1, 1)
+                        return@withContext JSONObject().apply {
+                            put("ref", source.file.canonicalPath)
+                            put("bytes", bytes)
+                            put("entries", 1)
+                            put("operationId", opId)
+                        }
+                    }
                     if (targetFile.exists() && conflict == "overwrite") {
                         targetFile.deleteRecursively()
                     }
@@ -1063,8 +1086,9 @@ class FilesBridgeModule(
         val prefix = "https://appassets.androidplatform.net/__bridge_media__/"
         if (!url.startsWith(prefix)) return false
         val token = url.removePrefix(prefix)
-        contentMediaRegistry.remove(token)
-        return host.revokeContentMedia(token)
+        val removed = contentMediaRegistry.remove(token) != null
+        host.revokeContentMedia(token)
+        return removed
     }
 
     fun openStreamForToken(token: String): Triple<InputStream, String, Long?>? {
